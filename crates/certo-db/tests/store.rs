@@ -455,3 +455,46 @@ async fn stale_acmedns_accounts_and_expired_txt() {
     );
     assert!(db.expire_txt(now - 2 * 3600).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn cleanup_preserves_legacy_registrations_and_used_accounts_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("certo.db");
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    let base = "dns.example.net";
+    let (legacy, legacy_key, _) = db.create_acmedns_account(Vec::new()).await.unwrap();
+    drop(db);
+
+    // Restore the original v1 table layout before reopening, as on an upgrade.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER mark_acmedns_registration_used;
+             DROP TRIGGER forget_unused_acmedns_registration;
+             DROP TABLE unused_acmedns_registrations;",
+        )
+        .unwrap();
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    let (used, used_key, used_sub) = db.create_acmedns_account(Vec::new()).await.unwrap();
+    let (unused, unused_key, unused_sub) = db.create_acmedns_account(Vec::new()).await.unwrap();
+    let used_name = format!("{used_sub}.{base}");
+    db.present_txt(&used_name, "token").await.unwrap();
+    db.cleanup_txt(&used_name, "token").await.unwrap();
+    drop(db);
+
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(db.schema_version().await.unwrap(), DB_VERSION);
+    assert_eq!(
+        db.delete_stale_acmedns_accounts(i64::MAX, base)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(db.user_by_username(&legacy).await.is_ok());
+    assert!(db.api_key_by_value(&legacy_key).await.is_ok());
+    assert!(db.user_by_username(&used).await.is_ok());
+    assert!(db.api_key_by_value(&used_key).await.is_ok());
+    assert!(db.user_by_username(&unused).await.is_err());
+    assert!(db.api_key_by_value(&unused_key).await.is_err());
+    assert!(db.subdomain_owner(&unused_sub).await.is_err());
+}

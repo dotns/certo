@@ -208,9 +208,12 @@ otherwise the self-issued challenge cannot be validated.
   touching PowerDNS by hand or when the two numbers differ.
 - **Housekeeping** — every hour (and once at startup) certo deletes challenge TXT values
   older than 2 hours (ACME validates within minutes; acme-dns clients never remove them)
-  and anonymous acme-dns accounts (`POST /register`) that are 7 days old and never
-  published a value. The admin area's Users tab has "Clean up" to run the account part
-  with any age, and both the Users and Domains tabs delete selected rows in bulk.
+  and tracked anonymous acme-dns accounts (`POST /register`) older than 7 days that
+  have never published a value and have no hosted zones. Accounts created before
+  usage tracking was added are not eligible for this cleanup, because their TXT
+  history is unknown. The admin area's Users tab has "Clean up" to run the same
+  account cleanup with any age, and both the Users and Domains tabs delete selected
+  rows in bulk.
 - **Sessions** — set `api.jwt_secret` explicitly, otherwise every restart invalidates all
   dashboard sessions.
 - **Admin API** — leave `api.admin_key` empty to keep `/admin/*` disabled.
