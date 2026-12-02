@@ -6,7 +6,7 @@ use certo_core::User;
 use crate::{
     error::{ApiError, ApiResult},
     state::AppState,
-    web::{delete_user_for, sync_txt},
+    web::sync_txt,
 };
 
 /// How long a challenge value stays published after its last write.
@@ -29,14 +29,25 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Anonymous acme-dns accounts older than `days` that never published a value.
+fn account_cutoff(days: u32) -> i64 {
+    now() - i64::from(days) * 86_400
+}
+
+/// Tracked anonymous registrations older than `days` that never published a value.
 pub(crate) async fn stale_accounts(state: &AppState, days: u32) -> ApiResult<Vec<User>> {
-    let before = now() - i64::from(days) * 86_400;
     state
         .db
-        .stale_acmedns_accounts(before, &state.opts.base_domain)
+        .stale_acmedns_accounts(account_cutoff(days), &state.opts.base_domain)
         .await
         .map_err(|e| ApiError::db("stale acme-dns accounts", &e))
+}
+
+pub(crate) async fn delete_stale_accounts(state: &AppState, days: u32) -> ApiResult<usize> {
+    state
+        .db
+        .delete_stale_acmedns_accounts(account_cutoff(days), &state.opts.base_domain)
+        .await
+        .map_err(|e| ApiError::db("delete stale acme-dns accounts", &e))
 }
 
 /// Removes challenge values older than [`CHALLENGE_RETENTION`] and acme-dns accounts
@@ -52,16 +63,9 @@ pub async fn sweep(state: &AppState) -> Result<SweepReport, String> {
         sync_txt(state, name).await;
     }
     let days = u32::try_from(ACMEDNS_ACCOUNT_RETENTION.as_secs() / 86_400).unwrap_or(7);
-    let unused = stale_accounts(state, days)
+    let accounts = delete_stale_accounts(state, days)
         .await
-        .map_err(|e| format!("stale acme-dns accounts: {e:?}"))?;
-    let mut accounts = 0;
-    for user in unused {
-        delete_user_for(state, user.id)
-            .await
-            .map_err(|e| format!("delete {}: {e:?}", user.username))?;
-        accounts += 1;
-    }
+        .map_err(|e| format!("delete stale acme-dns accounts: {e:?}"))?;
     Ok(SweepReport {
         expired_names: names.len(),
         accounts,

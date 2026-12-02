@@ -40,6 +40,25 @@ CREATE TABLE IF NOT EXISTS api_keys(
     created_at INT NOT NULL,
     FOREIGN KEY(user_id) REFERENCES users(id)
 );
+-- Membership means a newly tracked anonymous registration has never published TXT.
+-- Existing accounts are intentionally not backfilled: absence of TXT is not history.
+CREATE TABLE IF NOT EXISTS unused_acmedns_registrations(
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE
+);
+-- Challenge names are <subdomain>.<base_domain> and subdomains are globally unique.
+-- Cover both publishing paths, in the same transaction as the TXT write.
+CREATE TRIGGER IF NOT EXISTS mark_acmedns_registration_used AFTER INSERT ON txt
+BEGIN
+    DELETE FROM unused_acmedns_registrations WHERE user_id = (
+        SELECT user_id FROM user_domains
+        WHERE subdomain = substr(NEW.Domain, 1, instr(NEW.Domain, '.') - 1)
+    );
+END;
+-- Also clean up when a user is deleted on connections without foreign keys enabled.
+CREATE TRIGGER IF NOT EXISTS forget_unused_acmedns_registration AFTER DELETE ON users
+BEGIN
+    DELETE FROM unused_acmedns_registrations WHERE user_id = OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS zones(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER,
@@ -114,7 +133,7 @@ pub(crate) fn init(conn: &mut Connection) -> Result<(), DbError> {
             if version != DB_VERSION || !has_column(conn, "zones", "version")? {
                 return Err(DbError::UnsupportedVersion(version));
             }
-            // A hand-migrated database has the columns but not the zone data tables.
+            // Create additive tables and triggers for existing version-1 databases too.
             conn.execute_batch(TABLES)?;
             Ok(())
         }

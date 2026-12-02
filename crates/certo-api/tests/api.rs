@@ -1191,8 +1191,12 @@ async fn cleanup_and_sweep_remove_unused_accounts_and_expired_values() {
         .collect();
     assert_eq!(names, [used.clone(), fresh.clone()]);
 
-    // The hourly sweep: the value ages past the retention, the used account becomes stale.
-    api.sql("UPDATE txt SET LastUpdate = LastUpdate - 3*3600");
+    let (sweep_unused, _, _) = register_acmedns(&api, &[]).await;
+    // The sweep removes an expired TXT and a genuinely unused account, independently.
+    api.sql(&format!(
+        "UPDATE txt SET LastUpdate = LastUpdate - 3*3600;
+         UPDATE users SET created_at = created_at - 8*24*3600 WHERE username='{sweep_unused}';"
+    ));
     let report = certo_api::maintenance::sweep(&api.state).await.unwrap();
     assert_eq!((report.expired_names, report.accounts), (1, 1));
     assert_eq!(api.get("/admin/records", &admin).await.body, json!([]));
@@ -1212,7 +1216,31 @@ async fn cleanup_and_sweep_remove_unused_accounts_and_expired_values() {
         .iter()
         .map(|u| u["username"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names, [fresh]);
+    assert_eq!(names, [used.clone(), fresh]);
+    let r = api.get("/admin/cleanup", &admin).await;
+    assert_eq!(r.body, json!({"accounts": 0, "older_than_days": 7}));
+    let r = api.json("POST", "/admin/cleanup", &admin, json!({})).await;
+    assert_eq!(r.body, json!({"deleted": 0}));
     let report = certo_api::maintenance::sweep(&api.state).await.unwrap();
     assert_eq!(report, certo_api::maintenance::SweepReport::default());
+
+    // The same credentials and delegated name work again at renewal.
+    let renewal = "b".repeat(43);
+    let r = api
+        .json(
+            "POST",
+            "/update",
+            &hdr,
+            json!({"subdomain": sub, "txt": renewal}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        api.pdns
+            .zone("auth.example.org")
+            .unwrap()
+            .contents(&name, "TXT")
+            .len(),
+        1
+    );
 }

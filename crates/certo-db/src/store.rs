@@ -59,6 +59,16 @@ impl std::fmt::Debug for Db {
 const NO_LOGIN_HASH: &str = "!";
 const RETRIES: usize = 10;
 
+// Only select tracked registrations, and protect accounts with live TXT or hosted zones.
+const STALE_ACMEDNS_ACCOUNTS: &str =
+    "SELECT u.id, u.username, u.password_hash, u.created_at FROM users u
+     JOIN unused_acmedns_registrations r ON r.user_id = u.id
+     WHERE u.password_hash=?1 AND u.created_at < ?2
+       AND NOT EXISTS (SELECT 1 FROM user_domains d JOIN txt t ON t.Domain = d.subdomain || '.' || ?3
+                       WHERE d.user_id = u.id)
+       AND NOT EXISTS (SELECT 1 FROM zones z WHERE z.user_id = u.id)
+     ORDER BY u.id";
+
 pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -376,6 +386,10 @@ impl Db {
                         tx.execute(
                             "INSERT INTO user_domains (user_id, domain, subdomain, allowfrom) VALUES (?1, ?2, ?2, ?3)",
                             params![uid, subdomain, allow_from],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO unused_acmedns_registrations (user_id) VALUES (?1)",
+                            [uid],
                         )
                     });
                 match inserted {
@@ -448,8 +462,8 @@ impl Db {
         .await
     }
 
-    /// Anonymous acme-dns accounts created before `before` whose subdomains never got a
-    /// challenge value.
+    /// Tracked anonymous acme-dns accounts created before `before` that never published
+    /// a challenge value and have no hosted zones.
     pub async fn stale_acmedns_accounts(
         &self,
         before: i64,
@@ -457,15 +471,37 @@ impl Db {
     ) -> Result<Vec<User>, DbError> {
         let base_domain = base_domain.to_owned();
         self.run(move |c| {
-            let mut stmt = c.prepare(
-                "SELECT u.id, u.username, u.password_hash, u.created_at FROM users u
-                 WHERE u.password_hash=?1 AND u.created_at < ?2
-                   AND NOT EXISTS (SELECT 1 FROM user_domains d JOIN txt t ON t.Domain = d.subdomain || '.' || ?3
-                                   WHERE d.user_id = u.id)
-                 ORDER BY u.id",
-            )?;
+            let mut stmt = c.prepare(STALE_ACMEDNS_ACCOUNTS)?;
             let rows = stmt.query_map(params![NO_LOGIN_HASH, before, base_domain], user_row)?;
             Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
+    /// Selects and deletes unused registrations in one write transaction, so a TXT
+    /// write cannot mark a selected registration used between selection and deletion.
+    pub async fn delete_stale_acmedns_accounts(
+        &self,
+        before: i64,
+        base_domain: &str,
+    ) -> Result<usize, DbError> {
+        let base_domain = base_domain.to_owned();
+        self.run(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let users = tx
+                .prepare(STALE_ACMEDNS_ACCOUNTS)?
+                .query_map(params![NO_LOGIN_HASH, before, base_domain], |row| {
+                    row.get::<_, i64>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in &users {
+                // Candidates have neither challenge TXT values nor hosted zones.
+                tx.execute("DELETE FROM api_keys WHERE user_id=?1", [id])?;
+                tx.execute("DELETE FROM user_domains WHERE user_id=?1", [id])?;
+                tx.execute("DELETE FROM users WHERE id=?1", [id])?;
+            }
+            tx.commit()?;
+            Ok(users.len())
         })
         .await
     }

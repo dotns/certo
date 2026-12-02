@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     auth::{Admin, JsonBody, hash_password},
     error::{ApiError, ApiResult},
-    maintenance::{ACMEDNS_ACCOUNT_RETENTION, stale_accounts},
+    maintenance::{ACMEDNS_ACCOUNT_RETENTION, delete_stale_accounts, stale_accounts},
     state::AppState,
     views::{DomainView, TxtView, UserView, txt_views},
     web::{Credentials, add_domain_for, delete_user_for, set_password, sync_txt},
@@ -270,11 +270,7 @@ pub(crate) async fn cleanup(
     State(state): State<AppState>,
     JsonBody(params): JsonBody<CleanupParams>,
 ) -> ApiResult<Json<Deleted>> {
-    let mut deleted = 0;
-    for user in stale_accounts(&state, params.older_than_days).await? {
-        delete_user_for(&state, user.id).await?;
-        deleted += 1;
-    }
+    let deleted = delete_stale_accounts(&state, params.older_than_days).await?;
     tracing::info!(
         deleted,
         days = params.older_than_days,
